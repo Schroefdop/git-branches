@@ -1,17 +1,22 @@
-#!/usr/bin/env bash
+#!/usr/bin/env zsh
 
 # ----------------------
-# Git helper functions
-# Merge branches
-# Checkout local branches
-# Find branches by keyword
-# Checkout remote branches
-# Delete local branches
+# Git helper functions (zsh) - source this file from your .zshrc
+#
+#   gm   [name]  merge a branch (--no-ff)
+#   gco  [name]  checkout a local branch (jumps to its worktree if it has one)
+#   gcor [name]  checkout a remote branch (creates a tracking branch)
+#   gbd  [name]  delete a local branch (asks for confirmation)
+#
+# Without an argument you get a numbered list to pick from.
+# With an argument that is not an exact match, branches are searched by keyword.
 # ----------------------
+
+autoload -U colors && colors
+
 _INPUT=
-
-branchesFile=$TMPDIR'branches'
-trap "{ rm -f $branchesFile; }" EXIT
+_CHOSEN=
+typeset -ga _BRANCHES
 
 _ACTION_MERGE="merge"
 _ACTION_CHECKOUT="checkout"
@@ -20,204 +25,241 @@ _ACTION_REMOTE_CHECKOUT="remote checkout"
 
 # git merge
 gm() {
-    _showListOrHandleUserInputForAction $_ACTION_MERGE $1
+    _showListOrHandleUserInputForAction "$_ACTION_MERGE" "$1"
 }
 
 # git checkout
 gco() {
-    _showListOrHandleUserInputForAction $_ACTION_CHECKOUT $1
+    _showListOrHandleUserInputForAction "$_ACTION_CHECKOUT" "$1"
 }
 
 # git branch -d
 gbd() {
-    _showListOrHandleUserInputForAction $_ACTION_DELETE $1
+    _showListOrHandleUserInputForAction "$_ACTION_DELETE" "$1"
 }
 
 # git checkout -t
 gcor() {
-    _showListOrHandleUserInputForAction $_ACTION_REMOTE_CHECKOUT $1
+    _showListOrHandleUserInputForAction "$_ACTION_REMOTE_CHECKOUT" "$1"
 }
 
 _showListOrHandleUserInputForAction() {
-    _ACTION=$1
-    _USER_INPUT=$2
+    local _action=$1
+    local _user_input=$2
 
-    if [ -z "$_USER_INPUT" ]; then
-        _presentBranchList $_ACTION
-    elif; then
-        _handleActionWithUserInput $_ACTION $_USER_INPUT
+    if [[ -z $_user_input ]]; then
+        _presentBranchList "$_action"
+    else
+        _handleActionWithUserInput "$_action" "$_user_input"
     fi
 }
 
+# Print the branches that are relevant for an action, one per line, without
+# markers, without the current branch and without origin/HEAD.
+_branchesForAction() {
+    local action=$1
+    local current
+    current=$(git branch --show-current 2>/dev/null)
+
+    if [[ $action == "$_ACTION_REMOTE_CHECKOUT" ]]; then
+        git for-each-ref --format='%(refname)' refs/remotes \
+            | sed 's#^refs/remotes/##' \
+            | grep -v '/HEAD$'
+    else
+        git for-each-ref --format='%(refname)' refs/heads \
+            | sed 's#^refs/heads/##' \
+            | if [[ -n $current ]]; then grep -vxF -- "$current"; else cat; fi
+    fi
+}
+
+# Fill the global array _BRANCHES for an action.
+_loadBranches() {
+    _BRANCHES=("${(@f)$(_branchesForAction "$1")}")
+    _BRANCHES=("${(@)_BRANCHES:#}") # drop empty elements
+}
+
 _presentBranchList() {
-    _ACTION=$1
+    local action=$1
+    local current
 
-    _addBranchesToFileForAction $_ACTION
+    _loadBranches "$action"
 
-    currentBranch=$(git branch | grep \* | cut -d ' ' -f2)
-    echo "Current branch:\n$fg[green]$currentBranch$reset_color"
-    _removeCurrentBranchFromList
+    current=$(git branch --show-current 2>/dev/null)
+    [[ -z $current ]] && current="(detached HEAD at $(git rev-parse --short HEAD 2>/dev/null))"
+    printf 'Current branch:\n%s%s%s\n' "$fg[green]" "$current" "$reset_color"
 
-    echo "Branches available for $_ACTION:"
-    _listBranchesFromFile $branchesFile
+    if (( ${#_BRANCHES} == 0 )); then
+        printf 'No branches available for %s.\n' "$action"
+        return 1
+    fi
 
-    _validateInput 'Branch number: '
-    branch=$(head -$_INPUT $branchesFile | tail -1 | awk '{$1=$1};1')
+    printf 'Branches available for %s:\n' "$action"
+    _chooseBranch "${_BRANCHES[@]}" || return 1
 
-    _handleActionWithBranch $_ACTION $branch
+    _handleActionWithBranch "$action" "$_CHOSEN"
 }
 
-_addBranchesToFileForAction() {
-    _ACTION=$1
+# Show a numbered list, ask for a number, store the pick in _CHOSEN.
+_chooseBranch() {
+    local -a branches=("$@")
+    local i
 
-    case $_ACTION in
-    "remote checkout") git branch -r >$branchesFile ;; # Get remote branches
-    *) git branch >$branchesFile ;;                    # Get local branches
-    esac
+    for (( i = 1; i <= ${#branches}; i++ )); do
+        printf '%s. %s%s%s\n' "$i" "$fg[red]" "${branches[$i]}" "$reset_color"
+    done
+
+    _validateInput 'Branch number: ' "${#branches}" || return 1
+    _CHOSEN=${branches[$_INPUT]}
 }
 
-_handleActionWithKeyword() {
-    _ACTION=$1
-    _KEYWORD=$2
-
-    grepBranches=$TMPDIR'grepBranches'
-    trap "{ rm -f $grepBranches; }" EXIT
-
-    _addBranchesToFileForAction $_ACTION
-    _removeCurrentBranchFromList
-
-    hitCount=$(grep -i -c $_KEYWORD $branchesFile)
-    grep -i $_KEYWORD $branchesFile >$grepBranches
-
-    case $hitCount in
-    # If 0 results, return
-    0) return ;;
-
-    # If 1 result, give option to switch
-    1)
-        line=($(grep -i "$_KEYWORD" $grepBranches))
-
-        if read -q "choice?Did you mean $fg[green]$line$reset_color? [y/n] "; then
-            echo
-            _handleActionWithBranch $_ACTION "$line"
-        fi
-    ;;
-
-    # If multiple results, let the user choose
-    *)
-        echo "Found branches with keyword '$_KEYWORD'"
-        _listBranchesFromFile $grepBranches
-        _validateInput 'Branch number: '
-        branch=$(awk -v "line=$_INPUT" 'NR==line' $grepBranches | awk '{$1=$1};1')
-        _handleActionWithBranch $_ACTION $branch
-        ;;
-    esac
-}
-
-_removeCurrentBranchFromList() {
-    n=1
-    while read line; do
-        if [[ $line == *"*"* ]]; then
-            # Remove the current branch from the file, we cannot checkout current branch
-            sed -i "" $n\d $branchesFile
-        fi
-        n=$((n + 1))
-    done <$branchesFile
-}
-
-_listBranchesFromFile() {
-    FILE=$1
-
-    n=1
-    while read line; do
-        if [[ $line != *"*"* ]]; then
-            echo "$n. $fg[red]$line$reset_color"
-            n=$((n + 1))
-        fi
-    done <$FILE
-}
-
+# Ask for a number between 1 and $2. Returns 1 on EOF (Ctrl-D).
 _validateInput() {
-    while true; do
-        
-        # Read user input
-        printf $1
-        read tmp
+    local prompt=$1
+    local max=$2
+    local tmp
 
-        # If input is not an integer or if input is out of range, throw an error
-        # Ask for input again
+    while true; do
+        printf '%s' "$prompt"
+        read -r tmp || { echo; return 1; }
+
+        # If input is not an integer or is out of range, ask again
         if [[ ! $tmp =~ ^[0-9]+$ ]]; then
-            echo "$fg[red]Invalid input$reset_color"
-        elif [[ "$tmp" -lt "1" ]] || [[ "$tmp" -gt $((n - 1)) ]]; then
-            echo "$fg[red]Input out of range $reset_color"
+            printf '%sInvalid input%s\n' "$fg[red]" "$reset_color"
+        elif (( tmp < 1 || tmp > max )); then
+            printf '%sInput out of range%s\n' "$fg[red]" "$reset_color"
         else
             _INPUT=$tmp
-            break
+            return 0
         fi
     done
 }
 
-_handleActionWithUserInput() {
-    _ACTION=$1
-    _USER_INPUT=$2
+# Does the user's input name something we can act on directly?
+_refExists() {
+    local action=$1
+    local ref=$2
 
-    case $_ACTION in
-    $_ACTION_MERGE)
-        if ! git merge --no-ff $_USER_INPUT; then
-            _handleActionWithKeyword $_ACTION $_USER_INPUT
+    case $action in
+    "$_ACTION_REMOTE_CHECKOUT")
+        git show-ref --verify --quiet "refs/remotes/$ref"
+        ;;
+    "$_ACTION_CHECKOUT")
+        # local branch, tag/commit, or a remote branch git can auto-track
+        git show-ref --verify --quiet "refs/heads/$ref" \
+            || git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null \
+            || [[ -n $(git for-each-ref --format='%(refname)' "refs/remotes/*/$ref") ]]
+        ;;
+    *)
+        git show-ref --verify --quiet "refs/heads/$ref"
+        ;;
+    esac
+}
+
+_handleActionWithUserInput() {
+    local action=$1
+    local user_input=$2
+
+    # Only fall back to keyword search when the branch does not exist.
+    # A failing merge/checkout (conflicts, local changes) must not trigger it.
+    if _refExists "$action" "$user_input"; then
+        _handleActionWithBranch "$action" "$user_input"
+    else
+        _handleActionWithKeyword "$action" "$user_input"
+    fi
+}
+
+_handleActionWithKeyword() {
+    local action=$1
+    local keyword=$2
+    local b choice
+    local -a matches=()
+
+    _loadBranches "$action"
+
+    # Case-insensitive, literal (non-regex) substring match
+    for b in "${_BRANCHES[@]}"; do
+        if [[ ${(L)b} == *"${(L)keyword}"* ]]; then
+            matches+=("$b")
+        fi
+    done
+
+    case ${#matches} in
+    # No results
+    0)
+        printf 'No branches found matching %s\n' "$keyword"
+        return 1
+        ;;
+
+    # One result, offer to use it
+    1)
+        if read -q "choice?Did you mean $fg[green]${matches[1]}$reset_color? [y/n] "; then
+            echo
+            _handleActionWithBranch "$action" "${matches[1]}"
+        else
+            echo
         fi
         ;;
-    $_ACTION_REMOTE_CHECKOUT)
-        if ! git checkout -t $_USER_INPUT; then
-            _handleActionWithKeyword $_ACTION $_USER_INPUT
-        fi
-        ;;
-    $_ACTION_CHECKOUT)
-        if ! git checkout $_USER_INPUT; then
-            _handleActionWithKeyword $_ACTION $_USER_INPUT
-        fi
-        ;;
-    $_ACTION_DELETE)
-        if ! git branch -D $_USER_INPUT; then
-            _handleActionWithKeyword $_ACTION $_USER_INPUT
-        fi
+
+    # Multiple results, let the user choose
+    *)
+        printf "Found branches with keyword '%s'\n" "$keyword"
+        _chooseBranch "${matches[@]}" || return 1
+        _handleActionWithBranch "$action" "$_CHOSEN"
         ;;
     esac
 }
 
 _handleActionWithBranch() {
-    _ACTION=$1
-    _BRANCH=$2
+    local action=$1
+    local branch=$2
+    local choice force
 
-    # Trim leading '+' if branch is in another worktree
-    _BRANCH="${_BRANCH##+([[:space:]]|+)}"
-
-    case $_ACTION in
-    $_ACTION_MERGE) git merge --no-ff $_BRANCH ;;
-    $_ACTION_REMOTE_CHECKOUT) git checkout -t $_BRANCH ;;
-    $_ACTION_CHECKOUT) _handleCheckout $_BRANCH ;;
-    $_ACTION_DELETE)
-        if read -q "choice?$fg[red]Are you sure you want to delete branch $reset_color$_BRANCH$fg[red]? [y/n]$reset_color "; then
+    case $action in
+    "$_ACTION_MERGE")
+        git merge --no-ff "$branch"
+        ;;
+    "$_ACTION_REMOTE_CHECKOUT")
+        git checkout -t "$branch"
+        ;;
+    "$_ACTION_CHECKOUT")
+        _handleCheckout "$branch"
+        ;;
+    "$_ACTION_DELETE")
+        if read -q "choice?${fg[red]}Are you sure you want to delete branch ${reset_color}${branch}${fg[red]}? [y/n]${reset_color} "; then
             echo
-            git branch -D $_BRANCH
+            # Safe delete first; only offer force when git says it is unmerged
+            if ! git branch -d "$branch"; then
+                if read -q "force?Branch is not fully merged. Force delete with -D? [y/n] "; then
+                    echo
+                    git branch -D "$branch"
+                else
+                    echo
+                fi
+            fi
+        else
+            echo
         fi
+        ;;
     esac
 }
 
-_handleCheckout() { 
-    _BRANCH=$1
+_handleCheckout() {
+    local branch=$1
+    local worktree_path worktree_name
 
-    local worktree_path
-    worktree_path=$(git worktree list --porcelain | awk -v b="refs/heads/${_BRANCH}" '
-        $1 == "worktree" { path=$2 }
-        $1 == "branch" && $2 == b { print path }
+    # If the branch is checked out in another worktree, cd there instead.
+    worktree_path=$(git worktree list --porcelain | awk -v b="refs/heads/${branch}" '
+        /^worktree / { path = substr($0, 10) }
+        $0 == "branch " b { print path }
     ')
 
-    if [[ -n "$worktree_path" ]]; then
-        worktree_name=$(basename "$worktree_path")
-        echo "Checked out $fg[green]$_BRANCH$reset_color at worktree: $fg[green]$worktree_name$reset_color"
+    if [[ -n $worktree_path ]]; then
+        worktree_name=${worktree_path:t}
+        printf 'Checked out %s%s%s at worktree: %s%s%s\n' \
+            "$fg[green]" "$branch" "$reset_color" \
+            "$fg[green]" "$worktree_name" "$reset_color"
         cd "$worktree_path" || return 1
     else
-        git checkout "$_BRANCH"
+        git checkout "$branch"
     fi
 }
